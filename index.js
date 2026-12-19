@@ -1,0 +1,451 @@
+import { DurableObject } from "cloudflare:workers";
+
+const FALLBACK_MS = 3000;   // wait this long for the same area before falling back
+const TYPING_MS = 1500;     // server-side typing throttle
+const MAX_LEN = 300;
+const AREAS = ["sitakund", "bangladesh"];
+const UID_RE = /^[A-Za-z0-9-]{8,64}$/;
+const ROOM_RE = /^\/room\/([0-9a-f-]{36})$/;
+// blocks phone numbers, IDs and links (same idea as the page)
+const BLOCKED_RE = /(\+?88\s?0?1\d{9})|(\b\d{7,}\b)|@|https?:|www\.|\.com|\.bd\b|wa\.me|t\.me|facebook|instagram|snapchat|telegram|whatsapp/i;
+
+function json(obj, status = 200) {
+  return new Response(JSON.stringify(obj), {
+    status,
+    headers: { "content-type": "application/json", "access-control-allow-origin": "*" },
+  });
+}
+
+function matchmaker(env) {
+  return env.MATCHMAKER.get(env.MATCHMAKER.idFromName("global"));
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname === "/health") return new Response("ok");
+
+    if (url.pathname === "/stats") {
+      return matchmaker(env).fetch("https://mm/stats");
+    }
+
+    if (url.pathname === "/ws") {
+      if (request.headers.get("Upgrade") !== "websocket") return new Response("expected websocket", { status: 426 });
+      if (!UID_RE.test(url.searchParams.get("uid") || "")) return new Response("bad uid", { status: 400 });
+      return matchmaker(env).fetch(request);
+    }
+
+    const m = url.pathname.match(ROOM_RE);
+    if (m) {
+      if (request.headers.get("Upgrade") !== "websocket") return new Response("expected websocket", { status: 426 });
+      if (!UID_RE.test(url.searchParams.get("uid") || "")) return new Response("bad uid", { status: 400 });
+      return env.CHAT_ROOM.get(env.CHAT_ROOM.idFromName(m[1])).fetch(request);
+    }
+
+    return new Response("not found", { status: 404 });
+  },
+};
+
+// ============================================================
+// Matchmaker: one global instance. Every queue change runs one
+// at a time (run()), so two people can never be paired twice.
+// ============================================================
+export class Matchmaker extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.env = env;
+    this.queue = [];     // [{ uid, area, since, fb }]
+    this.active = {};    // uid -> { roomId, matchArea }
+    this.chain = Promise.resolve();
+    ctx.blockConcurrencyWhile(async () => {
+      this.queue = (await ctx.storage.get("queue")) || [];
+      this.active = (await ctx.storage.get("active")) || {};
+    });
+  }
+
+  run(fn) {
+    const p = this.chain.then(fn);
+    this.chain = p.catch(() => {});
+    return p;
+  }
+
+  sockets(uid) {
+    return this.ctx.getWebSockets("uid:" + uid);
+  }
+
+  send(uid, obj) {
+    for (const ws of this.sockets(uid)) {
+      try { ws.send(JSON.stringify(obj)); } catch (e) {}
+    }
+  }
+
+  stats() {
+    const all = this.ctx.getWebSockets();
+    return {
+      total: all.length,
+      sitakund: all.filter(ws => (ws.deserializeAttachment() || {}).area === "sitakund").length,
+    };
+  }
+
+  async save() {
+    await this.ctx.storage.put({ queue: this.queue, active: this.active });
+  }
+
+  async scheduleAlarm() {
+    const pending = this.queue.filter(e => !e.fb);
+    if (pending.length === 0) {
+      await this.ctx.storage.deleteAlarm();
+      return;
+    }
+    const first = Math.min(...pending.map(e => e.since));
+    await this.ctx.storage.setAlarm(first + FALLBACK_MS);
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+
+    if (request.headers.get("Upgrade") === "websocket") {
+      const uid = url.searchParams.get("uid");
+      const [client, server] = Object.values(new WebSocketPair());
+      this.ctx.acceptWebSocket(server, ["uid:" + uid]);
+      server.serializeAttachment({ uid, area: null });
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
+    if (url.pathname === "/stats") return json(this.stats());
+
+    if (request.method === "POST" && url.pathname === "/release") {
+      const { uid } = await request.json();
+      await this.run(async () => {
+        delete this.active[uid];
+        await this.save();
+      });
+      return json({ ok: true });
+    }
+
+    if (request.method === "POST" && url.pathname === "/requeue") {
+      const { uid, area } = await request.json();
+      await this.run(() => this.join(uid, AREAS.includes(area) ? area : "bangladesh"));
+      return json({ ok: true });
+    }
+
+    return new Response("not found", { status: 404 });
+  }
+
+  async webSocketMessage(ws, message) {
+    let msg;
+    try { msg = JSON.parse(message); } catch (e) { return; }
+    const att = ws.deserializeAttachment() || {};
+    if (!att.uid) return;
+
+    await this.run(async () => {
+      if (msg.t === "join") {
+        const area = AREAS.includes(msg.area) ? msg.area : "bangladesh";
+        ws.serializeAttachment({ uid: att.uid, area });
+        await this.join(att.uid, area);
+      } else if (msg.t === "cancel") {
+        ws.serializeAttachment({ uid: att.uid, area: null });
+        await this.removeFromQueue(att.uid);
+      } else if (msg.t === "stats") {
+        ws.send(JSON.stringify(this.stats()));
+      }
+    });
+  }
+
+  async webSocketClose(ws) {
+    const att = ws.deserializeAttachment() || {};
+    if (!att.uid) return;
+    await this.run(async () => {
+      const others = this.sockets(att.uid).filter(s => s !== ws);
+      if (others.length === 0) await this.removeFromQueue(att.uid);
+    });
+  }
+
+  async join(uid, area) {
+    // already in a room: just tell the client where it is
+    if (this.active[uid]) {
+      this.send(uid, { t: "matched", roomId: this.active[uid].roomId, matchArea: this.active[uid].matchArea });
+      return;
+    }
+    // remove any old entry for this person first
+    this.queue = this.queue.filter(e => e.uid !== uid);
+
+    const mate = this.queue.find(e => e.area === area);
+    if (mate) {
+      await this.pair({ uid, area, since: Date.now(), fb: false }, mate);
+      return;
+    }
+
+    this.queue.push({ uid, area, since: Date.now(), fb: false });
+    await this.save();
+    this.send(uid, { t: "waiting", area });
+    await this.scheduleAlarm();
+  }
+
+  async pair(a, b) {
+    // remove both from the queue before anything else (no double pairing)
+    this.queue = this.queue.filter(e => e.uid !== a.uid && e.uid !== b.uid);
+
+    const roomId = crypto.randomUUID();
+    const matchArea = a.area === "sitakund" && b.area === "sitakund" ? "sitakund" : "bangladesh";
+
+    const stub = this.env.CHAT_ROOM.get(this.env.CHAT_ROOM.idFromName(roomId));
+    const res = await stub.fetch("https://room/init", {
+      method: "POST",
+      body: JSON.stringify({ roomId, members: [a.uid, b.uid], matchArea }),
+    });
+    if (!res.ok) {
+      // room could not be created: put both back so nobody is lost
+      this.queue.push({ ...a, since: Date.now() }, { ...b, since: Date.now() });
+      await this.save();
+      await this.scheduleAlarm();
+      return;
+    }
+
+    this.active[a.uid] = { roomId, matchArea };
+    this.active[b.uid] = { roomId, matchArea };
+    await this.save();
+    this.send(a.uid, { t: "matched", roomId, matchArea });
+    this.send(b.uid, { t: "matched", roomId, matchArea });
+    await this.scheduleAlarm();
+  }
+
+  async removeFromQueue(uid) {
+    this.queue = this.queue.filter(e => e.uid !== uid);
+    await this.save();
+    await this.scheduleAlarm();
+  }
+
+  async alarm() {
+    await this.run(async () => {
+      const now = Date.now();
+      for (const e of [...this.queue]) {
+        if (!this.queue.includes(e) || e.fb || now - e.since < FALLBACK_MS) continue;
+        const other = e.area === "sitakund" ? "bangladesh" : "sitakund";
+        const mate = this.queue.find(x => x !== e && x.area === other);
+        if (mate) {
+          await this.pair(e, mate);
+          continue;
+        }
+        // nobody in the other area either: move to the other pool and tell the client
+        e.area = other;
+        e.fb = true;
+        e.since = now;
+        this.send(e.uid, { t: "fallback", area: other });
+      }
+      await this.save();
+      await this.scheduleAlarm();
+    });
+  }
+}
+
+// ============================================================
+// ChatRoom: one Durable Object per pair. Holds messages in memory
+// storage, relays them, tracks seen/delivered, and cleans up on
+// skip / leave / disconnect.
+// ============================================================
+export class ChatRoom extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.env = env;
+    this.meta = null;          // { roomId, members, matchArea, ended }
+    this.messages = [];        // [{ id, from, text, reply, delivered, seen }]
+    this.seq = 0;
+    this.lastTyping = new Map();
+    this.chain = Promise.resolve();
+    ctx.blockConcurrencyWhile(async () => {
+      this.meta = (await ctx.storage.get("meta")) || null;
+      this.messages = (await ctx.storage.get("messages")) || [];
+      this.seq = (await ctx.storage.get("seq")) || 0;
+    });
+  }
+
+  run(fn) {
+    const p = this.chain.then(fn);
+    this.chain = p.catch(() => {});
+    return p;
+  }
+
+  sockets(uid) {
+    return this.ctx.getWebSockets("uid:" + uid);
+  }
+
+  sendTo(uid, obj) {
+    for (const ws of this.sockets(uid)) {
+      try { ws.send(JSON.stringify(obj)); } catch (e) {}
+    }
+  }
+
+  other(uid) {
+    return this.meta.members.find(m => m !== uid);
+  }
+
+  async save() {
+    await this.ctx.storage.put({ meta: this.meta, messages: this.messages, seq: this.seq });
+  }
+
+  mm() {
+    return this.env.MATCHMAKER.get(this.env.MATCHMAKER.idFromName("global"));
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+
+    if (url.pathname === "/init" && request.method === "POST") {
+      const b = await request.json();
+      await this.run(async () => {
+        if (!this.meta) {
+          this.meta = { roomId: b.roomId, members: b.members, matchArea: b.matchArea, ended: false };
+          await this.save();
+        }
+      });
+      return json({ ok: true });
+    }
+
+    if (request.headers.get("Upgrade") === "websocket") {
+      const uid = url.searchParams.get("uid");
+      if (!this.meta || this.meta.ended || !this.meta.members.includes(uid)) {
+        return new Response("room not found", { status: 404 });
+      }
+      // one socket per person: an old tab gets replaced
+      for (const old of this.sockets(uid)) {
+        try { old.close(4000, "replaced"); } catch (e) {}
+      }
+      const [client, server] = Object.values(new WebSocketPair());
+      this.ctx.acceptWebSocket(server, ["uid:" + uid]);
+      server.serializeAttachment({ uid });
+
+      const partner = this.other(uid);
+      server.send(JSON.stringify({
+        t: "ready",
+        matchArea: this.meta.matchArea,
+        partnerOnline: this.sockets(partner).length > 0,
+      }));
+      this.sendTo(partner, { t: "partner", online: true });
+
+      // partner messages I now receive count as delivered
+      await this.run(async () => {
+        const ids = [];
+        for (const m of this.messages) {
+          if (m.from === partner && !m.delivered) { m.delivered = true; ids.push(m.id); }
+        }
+        if (ids.length) {
+          await this.save();
+          this.sendTo(partner, { t: "delivered", ids });
+        }
+      });
+
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
+    return new Response("not found", { status: 404 });
+  }
+
+  async webSocketMessage(ws, message) {
+    let msg;
+    try { msg = JSON.parse(message); } catch (e) { return; }
+    const { uid } = ws.deserializeAttachment() || {};
+    if (!uid) return;
+
+    await this.run(async () => {
+      if (!this.meta || this.meta.ended) return;
+      const partner = this.other(uid);
+      if (msg.t === "msg") await this.onMessage(uid, partner, msg);
+      else if (msg.t === "seen") await this.onSeen(partner, msg);
+      else if (msg.t === "typing") this.onTyping(uid, partner);
+      else if (msg.t === "skip") await this.end(uid, "skip", msg.area);
+      else if (msg.t === "leave") await this.end(uid, "leave");
+    });
+  }
+
+  async webSocketClose(ws, code) {
+    if (code === 4000) return;   // replaced by a newer tab, not a real leave
+    const { uid } = ws.deserializeAttachment() || {};
+    if (!uid) return;
+    await this.run(async () => {
+      if (!this.meta || this.meta.ended) return;
+      const others = this.sockets(uid).filter(s => s !== ws);
+      if (others.length === 0) await this.end(uid, "leave");
+    });
+  }
+
+  async onMessage(uid, partner, msg) {
+    const text = String(msg.text || "").trim();
+    if (!text || text.length > MAX_LEN) {
+      this.sendTo(uid, { t: "reject", cid: msg.cid, reason: "sendFail" });
+      return;
+    }
+    if (BLOCKED_RE.test(text)) {
+      this.sendTo(uid, { t: "reject", cid: msg.cid, reason: "noShare" });
+      return;
+    }
+    const reply = msg.reply && typeof msg.reply.body === "string"
+      ? String(msg.reply.body).slice(0, MAX_LEN) : null;
+
+    const id = ++this.seq;
+    const online = this.sockets(partner).length > 0;
+    this.messages.push({ id, from: uid, text, reply, delivered: online, seen: false });
+    if (this.messages.length > 300) this.messages.shift();
+    await this.save();
+
+    this.sendTo(uid, { t: "ack", cid: msg.cid, id });
+    this.sendTo(partner, { t: "msg", id, text, reply });
+    if (online) this.sendTo(uid, { t: "delivered", ids: [id] });
+  }
+
+  async onSeen(partner, msg) {
+    // the person who just read messages from `partner` tells us how far they read
+    const upTo = Number(msg.upTo) || 0;
+    const ids = [];
+    for (const m of this.messages) {
+      if (m.from === partner && m.id <= upTo && !m.seen) {
+        m.seen = true;
+        m.delivered = true;
+        ids.push(m.id);
+      }
+    }
+    if (ids.length) {
+      await this.save();
+      this.sendTo(partner, { t: "seen", ids });
+    }
+  }
+
+  onTyping(uid, partner) {
+    const now = Date.now();
+    if (now - (this.lastTyping.get(uid) || 0) < TYPING_MS) return;
+    this.lastTyping.set(uid, now);
+    this.sendTo(partner, { t: "typing" });
+  }
+
+  // Ends the room for both. Only the person who clicked Next is requeued.
+  async end(uid, reason, area) {
+    if (!this.meta || this.meta.ended) return;
+    const members = this.meta.members;
+    const partner = this.other(uid);
+    this.meta.ended = true;
+
+    this.sendTo(partner, { t: "ended", reason: "left" });
+    if (reason === "skip") this.sendTo(uid, { t: "skipped" });
+
+    for (const m of members) {
+      for (const ws of this.sockets(m)) {
+        try { ws.close(1000, reason); } catch (e) {}
+      }
+    }
+
+    // nothing is kept after the chat ends
+    await this.ctx.storage.deleteAll();
+    this.meta = null;
+    this.messages = [];
+    this.seq = 0;
+    this.lastTyping.clear();
+
+    const mm = this.mm();
+    for (const m of members) {
+      await mm.fetch("https://mm/release", { method: "POST", body: JSON.stringify({ uid: m }) });
+    }
+    if (reason === "skip" && AREAS.includes(area)) {
+      await mm.fetch("https://mm/requeue", { method: "POST", body: JSON.stringify({ uid, area }) });
+    }
+  }
+}
