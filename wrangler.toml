@@ -1,8 +1,7 @@
 name = "stranger-chat"
-main = "src/index.js"
+main = "index.js"
 compatibility_date = "2025-01-01"
 
-# Durable Objects (SQLite-backed, needed on the free plan)
 [[durable_objects.bindings]]
 name = "MATCHMAKER"
 class_name = "Matchmaker"
