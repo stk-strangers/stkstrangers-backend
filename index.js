@@ -98,7 +98,7 @@ export default {
       try { body = await request.json(); } catch (e) {}
       if (typeof body.id !== "string" || !UID_RE.test(body.id)) return json({ error: "bad id" }, 400, corsHeaders(request, env));
       const region = body.region === "sitakund" ? "sitakund" : "bangladesh";
-      await matchmaker(env).fetch(new Request("https://mm/ping", { method: "POST", body: JSON.stringify({ id: body.id, region }) }));
+      await matchmaker(env).fetch(new Request("https://mm/ping", { method: "POST", body: JSON.stringify({ id: body.id, region, leave: body.leave === true }) }));
       return json({ ok: true }, 200, corsHeaders(request, env));
     }
     if (url.pathname === "/stats") return matchmaker(env).fetch("https://mm/stats");
@@ -205,7 +205,8 @@ export class Matchmaker extends DurableObject {
 
     if (url.pathname === "/stats") return json(this.stats());
     if (request.method === "POST" && url.pathname === "/ping") {
-      const { id, region } = await request.json();
+      const { id, region, leave } = await request.json();
+      if (leave) { this.presence.delete(id); return json({ ok: true }); }   // page closed or refreshed
       this.presence.set(id, { region, at: Date.now() });
       return json({ ok: true });
     }
