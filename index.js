@@ -158,7 +158,7 @@ export class Matchmaker extends DurableObject {
   stats() {
     const all = this.ctx.getWebSockets();
     return {
-      total: all.length,
+      total: all.length + Object.keys(this.active).length,
       sitakund: all.filter(ws => (ws.deserializeAttachment() || {}).area === "sitakund").length,
     };
   }
