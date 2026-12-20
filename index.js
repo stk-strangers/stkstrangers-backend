@@ -91,6 +91,16 @@ export default {
     const url = new URL(request.url);
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders(request, env) });
     if (url.pathname === "/health") return new Response("ok");
+
+    if (url.pathname === "/ping" && request.method === "POST") {
+      if (!originOk(request, env)) return new Response("forbidden", { status: 403 });
+      let body = {};
+      try { body = await request.json(); } catch (e) {}
+      if (typeof body.id !== "string" || !UID_RE.test(body.id)) return json({ error: "bad id" }, 400, corsHeaders(request, env));
+      const region = body.region === "sitakund" ? "sitakund" : "bangladesh";
+      await matchmaker(env).fetch(new Request("https://mm/ping", { method: "POST", body: JSON.stringify({ id: body.id, region }) }));
+      return json({ ok: true }, 200, corsHeaders(request, env));
+    }
     if (url.pathname === "/stats") return matchmaker(env).fetch("https://mm/stats");
 
     if (url.pathname === "/session" && request.method === "POST") {
@@ -132,6 +142,7 @@ export class Matchmaker extends DurableObject {
     this.env = env;
     this.queue = [];     // [{ uid, area, since, fb }]
     this.active = {};    // uid -> { roomId, matchArea }
+    this.presence = new Map();   // visitor id -> { region, at }  (heartbeats from open pages)
     this.chain = Promise.resolve();
     ctx.blockConcurrencyWhile(async () => {
       this.queue = (await ctx.storage.get("queue")) || [];
@@ -156,11 +167,15 @@ export class Matchmaker extends DurableObject {
   }
 
   stats() {
-    const all = this.ctx.getWebSockets();
-    return {
-      total: all.length + Object.keys(this.active).length,
-      sitakund: all.filter(ws => (ws.deserializeAttachment() || {}).area === "sitakund").length,
-    };
+    const now = Date.now();
+    let total = 0;
+    let sitakund = 0;
+    for (const [id, v] of this.presence) {
+      if (now - v.at > 45000) { this.presence.delete(id); continue; }   // gone after 45 s without a heartbeat
+      total++;
+      if (v.region === "sitakund") sitakund++;
+    }
+    return { total, sitakund };
   }
 
   async save() {
@@ -189,6 +204,11 @@ export class Matchmaker extends DurableObject {
     }
 
     if (url.pathname === "/stats") return json(this.stats());
+    if (request.method === "POST" && url.pathname === "/ping") {
+      const { id, region } = await request.json();
+      this.presence.set(id, { region, at: Date.now() });
+      return json({ ok: true });
+    }
 
     if (request.method === "POST" && url.pathname === "/release") {
       const { uid } = await request.json();
