@@ -9,11 +9,77 @@ const ROOM_RE = /^\/room\/([0-9a-f-]{36})$/;
 // blocks phone numbers, IDs and links (same idea as the page)
 const BLOCKED_RE = /(\+?88\s?0?1\d{9})|(\b\d{7,}\b)|@|https?:|www\.|\.com|\.bd\b|wa\.me|t\.me|facebook|instagram|snapchat|telegram|whatsapp/i;
 
-function json(obj, status = 200) {
+function json(obj, status = 200, extra = {}) {
   return new Response(JSON.stringify(obj), {
     status,
-    headers: { "content-type": "application/json", "access-control-allow-origin": "*" },
+    headers: { "content-type": "application/json", "access-control-allow-origin": "*", ...extra },
   });
+}
+
+const enc = new TextEncoder();
+const SESSION_MS = 6 * 60 * 60 * 1000;   // a visitor session lasts 6 hours
+const DEFAULT_ORIGIN = "https://stk-strangers.github.io";
+
+function allowedOrigin(env) {
+  return env.ALLOWED_ORIGIN || DEFAULT_ORIGIN;
+}
+function originOk(request, env) {
+  return request.headers.get("Origin") === allowedOrigin(env);
+}
+function corsHeaders(request, env) {
+  return {
+    "access-control-allow-origin": allowedOrigin(env),
+    "access-control-allow-methods": "POST, OPTIONS",
+    "access-control-allow-headers": "content-type",
+    "vary": "Origin",
+  };
+}
+function b64uEncode(bytes) {
+  let bin = "";
+  for (const b of new Uint8Array(bytes)) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+function b64uDecode(str) {
+  let b = str.replace(/-/g, "+").replace(/_/g, "/");
+  while (b.length % 4) b += "=";
+  const bin = atob(b);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+async function hmacKey(secret) {
+  return crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+}
+async function makeToken(uid, secret) {
+  const exp = Date.now() + SESSION_MS;
+  const body = uid + "." + exp;
+  const sig = b64uEncode(await crypto.subtle.sign("HMAC", await hmacKey(secret), enc.encode(body)));
+  return { token: body + "." + sig, exp };
+}
+async function readToken(token, secret) {
+  if (!token || !secret) return null;
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+  const [uid, exp, sig] = parts;
+  if (!UID_RE.test(uid) || Date.now() > Number(exp)) return null;
+  try {
+    const ok = await crypto.subtle.verify("HMAC", await hmacKey(secret), b64uDecode(sig), enc.encode(uid + "." + exp));
+    return ok ? uid : null;
+  } catch (e) {
+    return null;
+  }
+}
+// Cloudflare Turnstile: the captcha token is checked on the server
+async function turnstileOk(env, captcha, ip) {
+  if (!env.TURNSTILE_SECRET) return true;          // not set yet: captcha check is skipped
+  if (!captcha) return false;
+  const f = new FormData();
+  f.append("secret", env.TURNSTILE_SECRET);
+  f.append("response", captcha);
+  if (ip) f.append("remoteip", ip);
+  const r = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", { method: "POST", body: f });
+  const j = await r.json();
+  return !!j.success;
 }
 
 function matchmaker(env) {
@@ -23,23 +89,33 @@ function matchmaker(env) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders(request, env) });
     if (url.pathname === "/health") return new Response("ok");
+    if (url.pathname === "/stats") return matchmaker(env).fetch("https://mm/stats");
 
-    if (url.pathname === "/stats") {
-      return matchmaker(env).fetch("https://mm/stats");
+    if (url.pathname === "/session" && request.method === "POST") {
+      if (!originOk(request, env)) return new Response("forbidden", { status: 403 });
+      if (!env.SESSION_SECRET) return new Response("server not configured", { status: 500 });
+      let body = {};
+      try { body = await request.json(); } catch (e) {}
+      if (!(await turnstileOk(env, body.captcha, request.headers.get("CF-Connecting-IP")))) {
+        return json({ error: "captcha" }, 403, corsHeaders(request, env));
+      }
+      const uid = crypto.randomUUID();
+      const { token, exp } = await makeToken(uid, env.SESSION_SECRET);
+      return json({ uid, token, exp }, 200, corsHeaders(request, env));
     }
 
-    if (url.pathname === "/ws") {
+    if (url.pathname === "/ws" || ROOM_RE.test(url.pathname)) {
       if (request.headers.get("Upgrade") !== "websocket") return new Response("expected websocket", { status: 426 });
-      if (!UID_RE.test(url.searchParams.get("uid") || "")) return new Response("bad uid", { status: 400 });
-      return matchmaker(env).fetch(request);
-    }
-
-    const m = url.pathname.match(ROOM_RE);
-    if (m) {
-      if (request.headers.get("Upgrade") !== "websocket") return new Response("expected websocket", { status: 426 });
-      if (!UID_RE.test(url.searchParams.get("uid") || "")) return new Response("bad uid", { status: 400 });
-      return env.CHAT_ROOM.get(env.CHAT_ROOM.idFromName(m[1])).fetch(request);
+      if (!originOk(request, env)) return new Response("forbidden", { status: 403 });
+      const uid = await readToken(url.searchParams.get("token"), env.SESSION_SECRET);
+      if (!uid) return new Response("unauthorized", { status: 401 });
+      url.searchParams.delete("token");
+      url.searchParams.set("uid", uid);
+      if (url.pathname === "/ws") return matchmaker(env).fetch(new Request(url, request));
+      const m = url.pathname.match(ROOM_RE);
+      return env.CHAT_ROOM.get(env.CHAT_ROOM.idFromName(m[1])).fetch(new Request(url, request));
     }
 
     return new Response("not found", { status: 404 });
@@ -252,6 +328,7 @@ export class ChatRoom extends DurableObject {
     this.messages = [];        // [{ id, from, text, reply, delivered, seen }]
     this.seq = 0;
     this.lastTyping = new Map();
+    this.msgTimes = new Map();
     this.chain = Promise.resolve();
     ctx.blockConcurrencyWhile(async () => {
       this.meta = (await ctx.storage.get("meta")) || null;
@@ -370,6 +447,15 @@ export class ChatRoom extends DurableObject {
   }
 
   async onMessage(uid, partner, msg) {
+    const now = Date.now();
+    const recent = (this.msgTimes.get(uid) || []).filter(t => now - t < 5000);
+    if (recent.length >= 8) {
+      this.sendTo(uid, { t: "reject", cid: msg.cid, reason: "sendFail" });
+      return;
+    }
+    recent.push(now);
+    this.msgTimes.set(uid, recent);
+
     const text = String(msg.text || "").trim();
     if (!text || text.length > MAX_LEN) {
       this.sendTo(uid, { t: "reject", cid: msg.cid, reason: "sendFail" });
