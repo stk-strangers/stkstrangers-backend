@@ -466,7 +466,7 @@ export class ChatRoom extends DurableObject {
       return;
     }
     const reply = msg.reply && typeof msg.reply.body === "string"
-      ? String(msg.reply.body).slice(0, MAX_LEN) : null;
+      ? { body: String(msg.reply.body).slice(0, MAX_LEN), by: msg.reply.by === "me" ? "me" : "them" } : null;
 
     const id = ++this.seq;
     const online = this.sockets(partner).length > 0;
