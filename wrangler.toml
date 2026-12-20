@@ -2,6 +2,9 @@ name = "stranger-chat"
 main = "index.js"
 compatibility_date = "2025-01-01"
 
+[vars]
+ALLOWED_ORIGIN = "https://stk-strangers.github.io"
+
 [[durable_objects.bindings]]
 name = "MATCHMAKER"
 class_name = "Matchmaker"
