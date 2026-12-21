@@ -9,6 +9,9 @@ const ROOM_RE = /^\/room\/([0-9a-f-]{36})$/;
 // blocks phone numbers, IDs and links (same idea as the page)
 const BLOCKED_RE = /(\+?88\s?0?1\d{9})|(\b\d{7,}\b)|@|https?:|www\.|\.com|\.bd\b|wa\.me|t\.me|facebook|instagram|snapchat|telegram|whatsapp/i;
 
+const BOT_SYSTEM =
+  "You are a friendly, natural Bengali/Banglish stranger in a casual chat app. Keep replies short, warm, conversational, and under 2 sentences.";
+
 function json(obj, status = 200, extra = {}) {
   return new Response(JSON.stringify(obj), {
     status,
@@ -86,11 +89,65 @@ function matchmaker(env) {
   return env.MATCHMAKER.get(env.MATCHMAKER.idFromName("global"));
 }
 
+async function handleBot(request, env) {
+  const headers = { "content-type": "application/json", ...corsHeaders(request, env) };
+  try {
+    if (!originOk(request, env)) {
+      return new Response(JSON.stringify({ error: "forbidden" }), { status: 403, headers });
+    }
+    if (!env.AI || typeof env.AI.run !== "function") {
+      return new Response(JSON.stringify({ error: "ai_binding_missing" }), { status: 500, headers });
+    }
+
+    const body = await request.json();
+    const tokenOk = typeof body?.token === "string" && body.token.length >= 20 && (await readToken(body.token, env.SESSION_SECRET));
+    if (!tokenOk) {
+      return new Response(JSON.stringify({ error: "auth" }), { status: 401, headers });
+    }
+
+    const rawMsgs = Array.isArray(body.messages) ? body.messages : [];
+    let msgs = rawMsgs
+      .filter((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string")
+      .slice(-12)
+      .map((m) => ({ role: m.role, content: m.content.slice(0, MAX_LEN) }));
+
+    while (msgs.length && msgs[0].role !== "user") msgs.shift();
+    if (!msgs.length) {
+      return new Response(JSON.stringify({ error: "empty_messages" }), { status: 400, headers });
+    }
+
+    const out = await env.AI.run("@cf/google/gemma-4-26b-a4b-it", {
+      messages: [{ role: "system", content: BOT_SYSTEM }, ...msgs],
+      max_tokens: 200,
+    });
+
+    const raw =
+      (out && out.response) ||
+      (out && out.result && out.result.response) ||
+      (out && out.choices && out.choices[0] && out.choices[0].message && out.choices[0].message.content) ||
+      "";
+
+    const reply = String(raw)
+      .replace(/<think>[\s\S]*?<\/think>/g, "")
+      .trim()
+      .slice(0, MAX_LEN);
+
+    if (!reply) {
+      return new Response(JSON.stringify({ error: "empty", detail: "no_text_from_ai" }), { status: 502, headers });
+    }
+
+    return new Response(JSON.stringify({ reply }), { status: 200, headers });
+  } catch (e) {
+    return new Response(JSON.stringify({ error: "ai_fail", detail: String(e) }), { status: 500, headers });
+  }
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders(request, env) });
     if (url.pathname === "/health") return new Response("ok");
+    if (url.pathname === "/bot" && request.method === "POST") return handleBot(request, env);
 
     if (url.pathname === "/ping" && request.method === "POST") {
       if (!originOk(request, env)) return new Response("forbidden", { status: 403 });
