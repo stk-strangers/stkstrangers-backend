@@ -9,9 +9,6 @@ const ROOM_RE = /^\/room\/([0-9a-f-]{36})$/;
 // blocks phone numbers, IDs and links (same idea as the page)
 const BLOCKED_RE = /(\+?88\s?0?1\d{9})|(\b\d{7,}\b)|@|https?:|www\.|\.com|\.bd\b|wa\.me|t\.me|facebook|instagram|snapchat|telegram|whatsapp/i;
 
-const BOT_SYSTEM =
-  "You are a friendly, natural Bengali/Banglish stranger in a casual chat app. Keep replies short, warm, conversational, and under 2 sentences.";
-
 function json(obj, status = 200, extra = {}) {
   return new Response(JSON.stringify(obj), {
     status,
@@ -89,65 +86,11 @@ function matchmaker(env) {
   return env.MATCHMAKER.get(env.MATCHMAKER.idFromName("global"));
 }
 
-async function handleBot(request, env) {
-  const headers = { "content-type": "application/json", ...corsHeaders(request, env) };
-  try {
-    if (!originOk(request, env)) {
-      return new Response(JSON.stringify({ error: "forbidden" }), { status: 403, headers });
-    }
-    if (!env.AI || typeof env.AI.run !== "function") {
-      return new Response(JSON.stringify({ error: "ai_binding_missing" }), { status: 500, headers });
-    }
-
-    const body = await request.json();
-    const tokenOk = typeof body?.token === "string" && body.token.length >= 20 && (await readToken(body.token, env.SESSION_SECRET));
-    if (!tokenOk) {
-      return new Response(JSON.stringify({ error: "auth" }), { status: 401, headers });
-    }
-
-    const rawMsgs = Array.isArray(body.messages) ? body.messages : [];
-    let msgs = rawMsgs
-      .filter((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string")
-      .slice(-12)
-      .map((m) => ({ role: m.role, content: m.content.slice(0, MAX_LEN) }));
-
-    while (msgs.length && msgs[0].role !== "user") msgs.shift();
-    if (!msgs.length) {
-      return new Response(JSON.stringify({ error: "empty_messages" }), { status: 400, headers });
-    }
-
-    const out = await env.AI.run("@cf/google/gemma-4-26b-a4b-it", {
-      messages: [{ role: "system", content: BOT_SYSTEM }, ...msgs],
-      max_tokens: 200,
-    });
-
-    const raw =
-      (out && out.response) ||
-      (out && out.result && out.result.response) ||
-      (out && out.choices && out.choices[0] && out.choices[0].message && out.choices[0].message.content) ||
-      "";
-
-    const reply = String(raw)
-      .replace(/<think>[\s\S]*?<\/think>/g, "")
-      .trim()
-      .slice(0, MAX_LEN);
-
-    if (!reply) {
-      return new Response(JSON.stringify({ error: "empty", detail: "no_text_from_ai" }), { status: 502, headers });
-    }
-
-    return new Response(JSON.stringify({ reply }), { status: 200, headers });
-  } catch (e) {
-    return new Response(JSON.stringify({ error: "ai_fail", detail: String(e) }), { status: 500, headers });
-  }
-}
-
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders(request, env) });
     if (url.pathname === "/health") return new Response("ok");
-    if (url.pathname === "/bot" && request.method === "POST") return handleBot(request, env);
 
     if (url.pathname === "/ping" && request.method === "POST") {
       if (!originOk(request, env)) return new Response("forbidden", { status: 403 });
@@ -316,12 +259,10 @@ export class Matchmaker extends DurableObject {
   }
 
   async join(uid, area) {
-    // already in a room: just tell the client where it is
     if (this.active[uid]) {
       this.send(uid, { t: "matched", roomId: this.active[uid].roomId, matchArea: this.active[uid].matchArea });
       return;
     }
-    // remove any old entry for this person first
     this.queue = this.queue.filter(e => e.uid !== uid);
 
     const mate = this.queue.find(e => e.area === area);
@@ -337,7 +278,6 @@ export class Matchmaker extends DurableObject {
   }
 
   async pair(a, b) {
-    // remove both from the queue before anything else (no double pairing)
     this.queue = this.queue.filter(e => e.uid !== a.uid && e.uid !== b.uid);
 
     const roomId = crypto.randomUUID();
@@ -349,7 +289,6 @@ export class Matchmaker extends DurableObject {
       body: JSON.stringify({ roomId, members: [a.uid, b.uid], matchArea }),
     });
     if (!res.ok) {
-      // room could not be created: put both back so nobody is lost
       this.queue.push({ ...a, since: Date.now() }, { ...b, since: Date.now() });
       await this.save();
       await this.scheduleAlarm();
@@ -381,7 +320,6 @@ export class Matchmaker extends DurableObject {
           await this.pair(e, mate);
           continue;
         }
-        // nobody in the other area either: move to the other pool and tell the client
         e.area = other;
         e.fb = true;
         e.since = now;
@@ -402,8 +340,8 @@ export class ChatRoom extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     this.env = env;
-    this.meta = null;          // { roomId, members, matchArea, ended }
-    this.messages = [];        // [{ id, from, text, reply, delivered, seen }]
+    this.meta = null;
+    this.messages = [];
     this.seq = 0;
     this.lastTyping = new Map();
     this.msgTimes = new Map();
@@ -462,7 +400,6 @@ export class ChatRoom extends DurableObject {
       if (!this.meta || this.meta.ended || !this.meta.members.includes(uid)) {
         return new Response("room not found", { status: 404 });
       }
-      // one socket per person: an old tab gets replaced
       for (const old of this.sockets(uid)) {
         try { old.close(4000, "replaced"); } catch (e) {}
       }
@@ -478,7 +415,6 @@ export class ChatRoom extends DurableObject {
       }));
       this.sendTo(partner, { t: "partner", online: true });
 
-      // partner messages I now receive count as delivered
       await this.run(async () => {
         const ids = [];
         for (const m of this.messages) {
@@ -514,7 +450,7 @@ export class ChatRoom extends DurableObject {
   }
 
   async webSocketClose(ws, code) {
-    if (code === 4000) return;   // replaced by a newer tab, not a real leave
+    if (code === 4000) return;
     const { uid } = ws.deserializeAttachment() || {};
     if (!uid) return;
     await this.run(async () => {
@@ -558,7 +494,6 @@ export class ChatRoom extends DurableObject {
   }
 
   async onSeen(partner, msg) {
-    // the person who just read messages from `partner` tells us how far they read
     const upTo = Number(msg.upTo) || 0;
     const ids = [];
     for (const m of this.messages) {
@@ -581,7 +516,6 @@ export class ChatRoom extends DurableObject {
     this.sendTo(partner, { t: "typing" });
   }
 
-  // Ends the room for both. Only the person who clicked Next is requeued.
   async end(uid, reason, area) {
     if (!this.meta || this.meta.ended) return;
     const members = this.meta.members;
@@ -597,7 +531,6 @@ export class ChatRoom extends DurableObject {
       }
     }
 
-    // nothing is kept after the chat ends
     await this.ctx.storage.deleteAll();
     this.meta = null;
     this.messages = [];
